@@ -11,12 +11,12 @@ use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dictation::context::ContextSnapshot;
-use crate::dictation::text_replacements::{ReplacementSet, TextReplacement};
+use crate::dictation::text_replacements::{Matchers, ReplacementSet, TextReplacement};
 
 pub(crate) mod csv;
 
@@ -500,10 +500,23 @@ fn corrections_for(entries: &[VocabularyEntry]) -> Option<SoundsLikeCorrections>
             phrases.push(replacement);
         }
     }
-    (!phrases.is_empty()).then(|| SoundsLikeCorrections {
-        phrases: ReplacementSet::new(&phrases).protecting(&protected),
-        words: ReplacementSet::new(&words).protecting(&protected),
-    })
+    if phrases.is_empty() {
+        return None;
+    }
+    // This runs after every transcript, before its paste.
+    static MATCHERS: OnceLock<Mutex<Matchers>> = OnceLock::new();
+    let mut matchers = MATCHERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let corrections = SoundsLikeCorrections {
+        phrases: ReplacementSet::new_with(&phrases, &mut matchers)
+            .protecting(&protected, &mut matchers),
+        words: ReplacementSet::new_with(&words, &mut matchers)
+            .protecting(&protected, &mut matchers),
+    };
+    matchers.finish();
+    Some(corrections)
 }
 
 /// Whether a spelling is long enough for the engine's exact-spelling pass: at

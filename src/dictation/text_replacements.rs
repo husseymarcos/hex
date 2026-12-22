@@ -1,4 +1,5 @@
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use regex::{Regex, RegexBuilder};
 
@@ -12,7 +13,7 @@ pub struct TextReplacement {
 
 #[derive(Clone)]
 struct CompiledRule {
-    matcher: Regex,
+    matcher: Arc<Regex>,
     output: String,
     /// A protection rule wins its match but writes back exactly the text it
     /// matched, so a replacement rule cannot rewrite a term from inside it.
@@ -25,6 +26,41 @@ struct Candidate {
     rule: usize,
 }
 
+/// Compiled phrases kept from one build of a list to the next. Compiling a
+/// phrase takes about 0.2 ms and running it under a microsecond, so a list
+/// rebuilt for every transcript compiles only the phrases that changed.
+#[derive(Default)]
+pub(crate) struct Matchers {
+    kept: HashMap<String, Arc<Regex>>,
+    used: HashMap<String, Arc<Regex>>,
+}
+
+impl Matchers {
+    fn get(&mut self, phrase: &str) -> Option<Arc<Regex>> {
+        if let Some(matcher) = self.used.get(phrase) {
+            return Some(Arc::clone(matcher));
+        }
+        let matcher = match self.kept.remove(phrase) {
+            Some(matcher) => matcher,
+            None => Arc::new(
+                RegexBuilder::new(&regex::escape(phrase))
+                    .case_insensitive(true)
+                    .unicode(true)
+                    .build()
+                    .ok()?,
+            ),
+        };
+        self.used.insert(phrase.to_string(), Arc::clone(&matcher));
+        Some(matcher)
+    }
+
+    /// Ends one build: drops every phrase it did not use, so the cache never
+    /// outgrows the list.
+    pub(crate) fn finish(&mut self) {
+        self.kept = std::mem::take(&mut self.used);
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ReplacementSet {
     rules: Vec<CompiledRule>,
@@ -32,9 +68,14 @@ pub(crate) struct ReplacementSet {
 
 impl ReplacementSet {
     pub(crate) fn new(rules: &[TextReplacement]) -> Self {
+        Self::new_with(rules, &mut Matchers::default())
+    }
+
+    /// [`Self::new`], reusing the phrases `matchers` already compiled.
+    pub(crate) fn new_with(rules: &[TextReplacement], matchers: &mut Matchers) -> Self {
         let rules = rules
             .iter()
-            .filter_map(|rule| compile(&rule.matched_phrase, &rule.output, false))
+            .filter_map(|rule| compile(&rule.matched_phrase, &rule.output, false, matchers))
             .collect();
         Self { rules }
     }
@@ -44,10 +85,10 @@ impl ReplacementSet {
     /// slice), so a replacement rule cannot rewrite a protected term or
     /// change its casing. Protection comes before the replacement rules, so
     /// it also wins a tie.
-    pub(crate) fn protecting(mut self, phrases: &[&str]) -> Self {
+    pub(crate) fn protecting(mut self, phrases: &[&str], matchers: &mut Matchers) -> Self {
         let mut protection = phrases
             .iter()
-            .filter_map(|phrase| compile(phrase, "", true))
+            .filter_map(|phrase| compile(phrase, "", true, matchers))
             .collect::<Vec<_>>();
         protection.append(&mut self.rules);
         self.rules = protection;
@@ -165,21 +206,21 @@ impl ReplacementSet {
 
 /// Compiles one phrase, case-insensitively. A protection rule keeps the
 /// matched text, so its output is never written.
-fn compile(phrase: &str, output: &str, protected: bool) -> Option<CompiledRule> {
+fn compile(
+    phrase: &str,
+    output: &str,
+    protected: bool,
+    matchers: &mut Matchers,
+) -> Option<CompiledRule> {
     let phrase = phrase.trim();
     if phrase.is_empty() {
         return None;
     }
-    RegexBuilder::new(&regex::escape(phrase))
-        .case_insensitive(true)
-        .unicode(true)
-        .build()
-        .ok()
-        .map(|matcher| CompiledRule {
-            matcher,
-            output: output.to_string(),
-            protected,
-        })
+    matchers.get(phrase).map(|matcher| CompiledRule {
+        matcher,
+        output: output.to_string(),
+        protected,
+    })
 }
 
 const HORIZONTAL_WHITESPACE: [char; 2] = [' ', '\t'];
@@ -398,12 +439,14 @@ mod tests {
 
     #[test]
     fn protect_rules_keep_the_matched_text_and_still_win_the_longest_match() {
-        let replacements = ReplacementSet::new(&[rule("rost", "Rust")]).protecting(&["Rust"]);
+        let replacements = ReplacementSet::new(&[rule("rost", "Rust")])
+            .protecting(&["Rust"], &mut Matchers::default());
         assert_eq!(replacements.replace("rust on the car"), "rust on the car");
         assert_eq!(replacements.replace("RUST on the car"), "RUST on the car");
         assert_eq!(replacements.replace("push to rost"), "push to Rust");
 
-        let replacements = ReplacementSet::new(&[rule("next", "Next.js")]).protecting(&["Next.js"]);
+        let replacements = ReplacementSet::new(&[rule("next", "Next.js")])
+            .protecting(&["Next.js"], &mut Matchers::default());
         assert_eq!(replacements.replace("next.js"), "next.js");
         assert_eq!(replacements.replace("Next.js"), "Next.js");
         assert_eq!(
@@ -414,10 +457,36 @@ mod tests {
 
     #[test]
     fn a_protect_rule_coexists_with_deletion_rules() {
-        let replacements = ReplacementSet::new(&[rule("um", "")]).protecting(&["umbrella", "Rust"]);
+        let replacements = ReplacementSet::new(&[rule("um", "")])
+            .protecting(&["umbrella", "Rust"], &mut Matchers::default());
         assert_eq!(replacements.replace("um umbrella"), "umbrella");
         assert_eq!(replacements.replace("hello um Rust"), "hello Rust");
         // The deletion semantics are unchanged where no protection matches.
         assert_eq!(replacements.replace("I um think so."), "I think so.");
+    }
+
+    #[test]
+    fn a_rebuilt_list_keeps_its_matchers_drops_unused_ones_and_replaces_the_same() {
+        let text = "Rost and rune ship next to Next.js";
+        let build = |rules: &[TextReplacement], matchers: &mut Matchers| {
+            let set = ReplacementSet::new_with(rules, matchers).protecting(&["Next.js"], matchers);
+            matchers.finish();
+            set
+        };
+        let rules = [rule("rost", "Rust"), rule("next", "Next.js")];
+        let mut matchers = Matchers::default();
+        let first = build(&rules, &mut matchers);
+        let again = build(&rules, &mut matchers);
+        assert_eq!(first.replace(text), "Rust and rune ship Next.js to Next.js");
+        assert_eq!(again.replace(text), first.replace(text));
+        for (first, again) in first.rules.iter().zip(&again.rules) {
+            assert!(Arc::ptr_eq(&first.matcher, &again.matcher));
+        }
+
+        // A reused phrase takes its new output; a dropped one leaves the cache.
+        let edited = build(&[rule("rost", "Roast")], &mut matchers);
+        assert_eq!(edited.replace(text), "Roast and rune ship next to Next.js");
+        assert_eq!(matchers.kept.len(), 2);
+        assert!(!matchers.kept.contains_key("next"));
     }
 }
